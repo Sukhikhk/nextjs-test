@@ -1,9 +1,9 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { Badge, Button, Card, SectionHeading, Stat, Tabs } from "@/components/ui";
+import { Badge, Button, Card, ScrollAffordance, SectionHeading, Stat, Tabs } from "@/components/ui";
 import { Donut, LineChart, Sparkline } from "@/components/charts";
-import { cn, fmtMoney } from "@/lib/utils";
+import { cn, fmtMoney, initScrollDepthTracking, trackEvent } from "@/lib/utils";
 import {
   IconArrowRight,
   IconBank,
@@ -70,6 +70,93 @@ function CountUp({
       {fmt.format(value)}
       {suffix}
     </span>
+  );
+}
+
+/* ------------------------- HeroEmailCapture ------------------------ */
+// Phase 2 (c): a lightweight, single-field conversion path placed above the
+// fold so users can convert without scrolling. Posts to the existing
+// /api/newsletter endpoint. Kept intentionally compact so it does not dominate
+// small mobile viewports.
+
+function HeroEmailCapture() {
+  const [email, setEmail] = useState("");
+  const [status, setStatus] = useState<"idle" | "loading" | "done" | "error">("idle");
+  const [message, setMessage] = useState("");
+
+  async function onSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (status === "loading") return;
+    setStatus("loading");
+    setMessage("");
+    trackEvent("hero_email_submit", { location: "above_fold" });
+    try {
+      const res = await fetch("/api/newsletter", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        setStatus("error");
+        setMessage((data && data.error) || "Something went wrong. Please try again.");
+        return;
+      }
+      setStatus("done");
+      setMessage("Thanks — check your inbox to confirm.");
+      trackEvent("hero_email_success", { location: "above_fold" });
+    } catch {
+      setStatus("error");
+      setMessage("Network error. Please try again.");
+    }
+  }
+
+  if (status === "done") {
+    return (
+      <div className="mt-6 flex items-center gap-2 rounded-xl border border-emerald-400/30 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-300">
+        <IconCheck className="h-4 w-4 shrink-0" />
+        <span>{message}</span>
+      </div>
+    );
+  }
+
+  return (
+    <form onSubmit={onSubmit} className="mt-6 max-w-md" noValidate>
+      <div className="flex flex-col gap-2 sm:flex-row">
+        <label htmlFor="hero-email" className="sr-only">
+          Work email
+        </label>
+        <input
+          id="hero-email"
+          type="email"
+          required
+          value={email}
+          onChange={(e) => {
+            setEmail(e.target.value);
+            if (status === "error") setStatus("idle");
+          }}
+          placeholder="you@company.com"
+          autoComplete="email"
+          className="w-full rounded-xl border border-white/15 bg-white/10 px-3.5 py-2.5 text-sm text-white placeholder:text-slate-400 focus:border-emerald-400 focus:outline-none"
+        />
+        <Button
+          type="submit"
+          variant="white"
+          className="shrink-0"
+          disabled={status === "loading"}
+        >
+          {status === "loading" ? "Sending…" : "Get started"}
+        </Button>
+      </div>
+      <p
+        className={cn(
+          "mt-2 text-xs",
+          status === "error" ? "text-rose-300" : "text-slate-400"
+        )}
+      >
+        {status === "error" ? message : "Get a 2-minute product tour in your inbox. No spam."}
+      </p>
+    </form>
   );
 }
 
@@ -368,6 +455,15 @@ export default function HomePage() {
     document.title = "Keelstone Financial — Financial operations for modern business";
   }, []);
 
+  // Phase 1: diagnostic instrumentation. Emit a page_view with device/referrer
+  // segmentation, and start additive (low-threshold) scroll-depth tracking.
+  // Both are consent-gated inside the analytics helpers.
+  useEffect(() => {
+    trackEvent("page_view", { page: "/", section: "home" });
+    const cleanup = initScrollDepthTracking({ page: "/" });
+    return cleanup;
+  }, []);
+
   useEffect(() => {
     if (tPaused) return;
     const id = setInterval(() => {
@@ -382,28 +478,37 @@ export default function HomePage() {
   return (
     <>
       {/* ------------------------------ Hero ------------------------------ */}
-      <section className="relative overflow-hidden bg-slate-950 text-white">
+      {/* Phase 2: min-h 100svh + flex column so the headline, single primary
+          CTA, and lightweight email capture all land within the first viewport
+          on every device size. */}
+      <section className="relative flex min-h-[100svh] flex-col overflow-hidden bg-slate-950 text-white">
         <div className="absolute -top-40 right-0 h-96 w-96 rounded-full bg-emerald-500/20 blur-3xl" />
         <div className="absolute -bottom-48 left-1/4 h-96 w-96 rounded-full bg-sky-500/10 blur-3xl" />
         <div className="absolute left-0 top-1/3 h-72 w-72 rounded-full bg-emerald-400/10 blur-3xl" />
-        <div className="relative mx-auto max-w-7xl px-4 pb-20 pt-20 sm:px-6 sm:pb-28 sm:pt-28 lg:px-8">
-          <div className="grid items-center gap-16 lg:grid-cols-2">
+        <div className="relative mx-auto flex w-full max-w-7xl flex-1 flex-col justify-center px-4 pb-16 pt-14 sm:px-6 sm:pb-20 sm:pt-20 lg:px-8">
+          <div className="grid items-center gap-12 lg:grid-cols-2 lg:gap-16">
             <div className="animate-fade-up">
               <div className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/5 px-3 py-1 text-xs text-slate-300">
                 <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse-soft" />
                 New: real-time FX rate locks on every transfer
               </div>
-              <h1 className="mt-6 text-4xl font-semibold tracking-tight sm:text-5xl lg:text-6xl">
+              <h1 className="mt-5 text-3xl font-semibold tracking-tight sm:text-5xl lg:text-6xl">
                 Payments, treasury, and spend.{" "}
                 <span className="text-emerald-400">One platform, one balance.</span>
               </h1>
-              <p className="mt-6 max-w-xl text-lg leading-relaxed text-slate-300">
+              <p className="mt-4 max-w-xl text-base leading-relaxed text-slate-300 sm:mt-6 sm:text-lg">
                 Keelstone gives finance teams a single, programmable home for global payments,
                 multi-currency treasury, credit, and corporate cards — with the controls your
                 auditors will actually like.
               </p>
-              <div className="mt-8 flex flex-wrap items-center gap-4">
-                <Button href="/demo" size="lg">
+
+              {/* Phase 2 (a): one clear primary CTA above the fold. */}
+              <div className="mt-7 flex flex-wrap items-center gap-3 sm:gap-4">
+                <Button
+                  href="/demo"
+                  size="lg"
+                  onClick={() => trackEvent("hero_cta_click", { cta: "get_a_demo" })}
+                >
                   Get a demo
                   <IconArrowRight className="h-4 w-4" />
                 </Button>
@@ -411,13 +516,18 @@ export default function HomePage() {
                   Explore pricing
                 </Button>
               </div>
-              <p className="mt-6 text-sm text-slate-400">
+
+              {/* Phase 2 (c): lightweight conversion path above the fold. */}
+              <HeroEmailCapture />
+
+              <p className="mt-5 text-sm text-slate-400">
                 No platform fee to start · 40+ currencies · Connect your banks in minutes
               </p>
             </div>
 
-            {/* Hero visual: mock dashboard cluster */}
-            <div className="relative animate-fade-up lg:justify-self-end">
+            {/* Hero visual: mock dashboard cluster. Hidden on small screens so
+                the headline + CTA + form own the first mobile viewport. */}
+            <div className="relative hidden animate-fade-up lg:block lg:justify-self-end">
               <div className="rounded-3xl border border-white/10 bg-white/[0.06] p-2 shadow-2xl backdrop-blur">
                 <div className="rounded-2xl bg-white p-5 sm:p-6">
                   <div className="flex items-center justify-between">
@@ -491,10 +601,22 @@ export default function HomePage() {
             </div>
           </div>
         </div>
+
+        {/* Phase 2 (b): animated scroll affordance signalling content below. */}
+        <div className="relative z-10 flex justify-center pb-6 sm:pb-8">
+          <ScrollAffordance
+            targetId="trusted-by"
+            label="See how it works"
+            onClick={() => trackEvent("scroll_affordance_click", { from: "hero" })}
+          />
+        </div>
       </section>
 
       {/* --------------------------- Logo marquee -------------------------- */}
-      <section className="border-b border-slate-200 bg-white py-12 sm:py-16">
+      <section
+        id="trusted-by"
+        className="scroll-mt-20 border-b border-slate-200 bg-white py-12 sm:py-16"
+      >
         <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
           <p className="text-center text-sm font-medium text-slate-500">
             Trusted by finance teams at

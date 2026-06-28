@@ -127,3 +127,167 @@ export function newAnonId(): string {
       : Math.random().toString(16).slice(2) + Date.now().toString(16);
   return "anon_" + rnd.replace(/-/g, "");
 }
+
+/* --------------------------- Analytics: segmentation --------------------------- */
+// Phase 1 diagnostic instrumentation for the above-the-fold optimization.
+// These helpers attach device-type and referrer-source dimensions to events so
+// the 53% non-scroll cohort can be segmented (mobile vs. referrer vs.
+// scrolled-but-below-threshold). All emission is consent-gated.
+
+export type DeviceType = "mobile" | "tablet" | "desktop";
+
+/**
+ * Coarse device-type classification from viewport width with a UA fallback.
+ * Intentionally low-entropy — used as a reporting dimension, not a fingerprint.
+ */
+export function getDeviceType(): DeviceType {
+  if (typeof window === "undefined") return "desktop";
+  const ua = navigator.userAgent || "";
+  const w = window.innerWidth || 0;
+  if (/Mobi|Android|iPhone|iPod/i.test(ua) || (w > 0 && w < 640)) return "mobile";
+  if (/iPad|Tablet/i.test(ua) || (w >= 640 && w < 1024)) return "tablet";
+  return "desktop";
+}
+
+export type ReferrerSource = {
+  /** Bucketed source: "direct" | "internal" | "search" | "social" | "referral" */
+  bucket: "direct" | "internal" | "search" | "social" | "referral";
+  /** Raw referrer hostname (empty for direct). Low-entropy reporting only. */
+  host: string;
+};
+
+const SEARCH_HOSTS = ["google.", "bing.", "duckduckgo.", "yahoo.", "ecosia.", "baidu."];
+const SOCIAL_HOSTS = [
+  "facebook.",
+  "fb.",
+  "instagram.",
+  "twitter.",
+  "x.com",
+  "t.co",
+  "linkedin.",
+  "lnkd.in",
+  "reddit.",
+  "youtube.",
+  "tiktok.",
+];
+
+/** Classify the document referrer into a coarse acquisition-source bucket. */
+export function getReferrerSource(): ReferrerSource {
+  if (typeof document === "undefined") return { bucket: "direct", host: "" };
+  const ref = document.referrer || "";
+  if (!ref) return { bucket: "direct", host: "" };
+  let host = "";
+  try {
+    host = new URL(ref).hostname.toLowerCase();
+  } catch {
+    return { bucket: "direct", host: "" };
+  }
+  const self =
+    typeof window !== "undefined" ? window.location.hostname.toLowerCase() : "";
+  if (self && host === self) return { bucket: "internal", host };
+  if (SEARCH_HOSTS.some((h) => host.includes(h))) return { bucket: "search", host };
+  if (SOCIAL_HOSTS.some((h) => host.includes(h))) return { bucket: "social", host };
+  return { bucket: "referral", host };
+}
+
+/** Minimal shape of the analytics data layer used across the app. */
+type ApdlEvent = Record<string, unknown> & { event: string };
+type ApdlWindow = Window & {
+  apdl?: { push: (e: ApdlEvent) => void } | ApdlEvent[];
+  __apdlConsent?: boolean;
+};
+
+/**
+ * Push an event to the `apdl` data layer, consent-gated. Supports both a
+ * push-style sink (`apdl.push`) and a raw array data layer. No-ops on the
+ * server or without consent.
+ */
+export function trackEvent(event: string, props: Record<string, unknown> = {}): void {
+  if (typeof window === "undefined") return;
+  if (!hasAnalyticsConsent()) return;
+  const w = window as ApdlWindow;
+  const layer = w.apdl ?? (w.apdl = []);
+  const payload: ApdlEvent = {
+    event,
+    ts: Date.now(),
+    // Phase 1 segmentation dimensions attached to every event.
+    deviceType: getDeviceType(),
+    ...(() => {
+      const r = getReferrerSource();
+      return { referrerBucket: r.bucket, referrerHost: r.host };
+    })(),
+    ...props,
+  };
+  if (Array.isArray(layer)) layer.push(payload);
+  else layer.push(payload);
+}
+
+/**
+ * Scroll-depth thresholds (as fraction of full scrollable page height).
+ *
+ * Phase 1 change: the lowest threshold is 0.10 (10%). This is ADDITIVE — the
+ * legacy 25/50/75/100 buckets are preserved for historical comparability, and
+ * the new 0.10 bucket lets us distinguish "scrolled slightly but below the old
+ * threshold" users from genuine non-scrollers. The lowest meaningful threshold
+ * is now well below 25% of page height.
+ */
+export const SCROLL_DEPTH_THRESHOLDS = [0.1, 0.25, 0.5, 0.75, 1] as const;
+
+/**
+ * Instrument scroll-depth tracking on the current page. Fires one event per
+ * threshold the user crosses (each at most once). Returns a cleanup function.
+ * Consent-gated via trackEvent. Safe to call from a useEffect.
+ */
+export function initScrollDepthTracking(
+  opts: { page?: string; thresholds?: readonly number[] } = {}
+): () => void {
+  if (typeof window === "undefined") return () => {};
+  const thresholds = (opts.thresholds ?? SCROLL_DEPTH_THRESHOLDS)
+    .slice()
+    .sort((a, b) => a - b);
+  const fired = new Set<number>();
+  const page = opts.page ?? window.location.pathname;
+  const startedAt = Date.now();
+
+  const evaluate = () => {
+    const doc = document.documentElement;
+    const scrollable = Math.max(doc.scrollHeight - window.innerHeight, 0);
+    // If the page is not scrollable, treat full-view as 100% depth.
+    const depth = scrollable <= 0 ? 1 : Math.min(window.scrollY / scrollable, 1);
+    for (const t of thresholds) {
+      if (depth + 0.0001 >= t && !fired.has(t)) {
+        fired.add(t);
+        trackEvent("scroll_depth", {
+          page,
+          threshold: t,
+          thresholdPct: Math.round(t * 100),
+          // Flag the new low bucket so reporting can isolate "scrolled but
+          // below the legacy 25% threshold" users without breaking old queries.
+          isLowThreshold: t < 0.25,
+          msSinceLoad: Date.now() - startedAt,
+        });
+      }
+    }
+  };
+
+  let ticking = false;
+  const onScroll = () => {
+    if (ticking) return;
+    ticking = true;
+    window.requestAnimationFrame(() => {
+      evaluate();
+      ticking = false;
+    });
+  };
+
+  // Evaluate once on init to capture pages that load already at full depth
+  // (e.g., short pages) and to baseline the 0% cohort.
+  evaluate();
+  window.addEventListener("scroll", onScroll, { passive: true });
+  window.addEventListener("resize", onScroll, { passive: true });
+
+  return () => {
+    window.removeEventListener("scroll", onScroll);
+    window.removeEventListener("resize", onScroll);
+  };
+}

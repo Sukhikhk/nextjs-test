@@ -537,6 +537,66 @@ export function AccordionItem({
   );
 }
 
+/* ---------------------------- ScrollAffordance ------------------------ */
+// Phase 2 (b): a visual cue that valuable content exists below the fold.
+// Renders an animated downward chevron; optionally scrolls to a target on click.
+
+export function ScrollAffordance({
+  targetId,
+  label = "Scroll to explore",
+  className,
+  tone = "light",
+  onClick,
+}: {
+  targetId?: string;
+  label?: string;
+  className?: string;
+  tone?: "light" | "dark";
+  onClick?: () => void;
+}) {
+  function handleClick() {
+    onClick?.();
+    if (targetId) {
+      const el = document.getElementById(targetId);
+      if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+    } else if (typeof window !== "undefined") {
+      window.scrollTo({ top: window.innerHeight, behavior: "smooth" });
+    }
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={handleClick}
+      aria-label={label}
+      className={cn(
+        "group inline-flex cursor-pointer flex-col items-center gap-1.5 focus:outline-none",
+        className
+      )}
+    >
+      <span
+        className={cn(
+          "text-[11px] font-medium uppercase tracking-[0.2em] transition-opacity",
+          tone === "dark" ? "text-slate-400" : "text-slate-300",
+          "opacity-80 group-hover:opacity-100"
+        )}
+      >
+        {label}
+      </span>
+      <span
+        className={cn(
+          "flex h-9 w-9 animate-bounce items-center justify-center rounded-full border transition-colors",
+          tone === "dark"
+            ? "border-slate-300 text-slate-500 group-hover:border-slate-400"
+            : "border-white/25 text-white/80 group-hover:border-white/50 group-hover:text-white"
+        )}
+      >
+        <IconChevronDown className="h-5 w-5" />
+      </span>
+    </button>
+  );
+}
+
 /* -------------------------------- Modal ------------------------------- */
 
 export function Modal({
