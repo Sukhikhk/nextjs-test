@@ -96,6 +96,37 @@ export type Incident = {
 
 export type SessionUser = { email: string; name: string; org: string };
 
+/* ----------------------------- Identity graph ---------------------------- */
+
+/**
+ * One node per observed anonymous id. Nodes carry the signals used by the
+ * priority-ordered resolution graph:
+ *   (1) authUserId  — authenticated identity (highest priority)
+ *   (2) the anonId itself is the persistent first-party cookie (Phase 1)
+ *   (3) fingerprint — coarse device hint, last-resort stitch signal
+ * `resolvedUserId` is the canonical cluster id (Phase 3 join key).
+ */
+export type IdentityNode = {
+  anonId: string;
+  resolvedUserId: string;
+  authUserId?: string;
+  fingerprint?: string;
+  firstSeen: string;
+  lastSeen: string;
+};
+
+export type IdentityMerge = {
+  at: string;
+  from: string; // resolvedUserId that was absorbed
+  into: string; // surviving resolvedUserId
+  reason: "auth" | "fingerprint";
+};
+
+export type IdentityGraph = {
+  nodes: Map<string, IdentityNode>; // keyed by anonId
+  merges: IdentityMerge[]; // append-only audit log
+};
+
 type Store = {
   transactions: Transaction[];
   invoices: Invoice[];
@@ -115,6 +146,7 @@ type Store = {
   demoRequests: Record<string, unknown>[];
   subscribers: string[];
   counters: { invoice: number; demo: number; contact: number };
+  identity: IdentityGraph;
 };
 
 function mulberry32(seed: number) {
@@ -669,6 +701,7 @@ function seedStore(): Store {
     demoRequests: [],
     subscribers: [],
     counters: { invoice: 46, demo: 1041, contact: 311 },
+    identity: { nodes: new Map(), merges: [] },
   };
 }
 
@@ -682,4 +715,160 @@ export function getStore(): Store {
     globalThis.__keelstoneStore = seedStore();
   }
   return globalThis.__keelstoneStore;
+}
+
+/* ----------------------- Identity resolution service ---------------------- */
+// Deterministic, priority-ordered identity graph used by /api/identity.
+// Priority: (1) authUserId  (2) persistent first-party anonId  (3) fingerprint.
+// All functions are idempotent and append an audit trail to `identity.merges`.
+
+export type IdentitySignal = {
+  anonId: string;
+  authUserId?: string;
+  fingerprint?: string;
+};
+
+export type ResolvedIdentity = {
+  anonId: string;
+  resolvedUserId: string;
+  authUserId?: string;
+  fingerprint?: string;
+};
+
+const canonical = (s: string) => "u_" + s;
+
+/**
+ * Re-point every node currently resolved to `from` onto `into`, recording one
+ * audit entry. No-op when from === into (keeps the operation idempotent).
+ */
+function mergeClusters(
+  g: IdentityGraph,
+  from: string,
+  into: string,
+  reason: IdentityMerge["reason"]
+): void {
+  if (from === into) return;
+  for (const node of g.nodes.values()) {
+    if (node.resolvedUserId === from) node.resolvedUserId = into;
+  }
+  g.merges.push({ at: new Date().toISOString(), from, into, reason });
+}
+
+/**
+ * Phase 1 + Phase 2: record an identity signal for a (persistent) anonId and
+ * incrementally stitch clusters that share an authenticated identity or a
+ * device fingerprint. Returns the resolved canonical id.
+ *
+ * Idempotent: replaying the same signal produces no new merges.
+ */
+export function recordIdentitySignal(sig: IdentitySignal): ResolvedIdentity {
+  const g = getStore().identity;
+  const now = new Date().toISOString();
+
+  let node = g.nodes.get(sig.anonId);
+  if (!node) {
+    node = {
+      anonId: sig.anonId,
+      resolvedUserId: canonical(sig.anonId),
+      firstSeen: now,
+      lastSeen: now,
+    };
+    g.nodes.set(sig.anonId, node);
+  } else {
+    node.lastSeen = now;
+  }
+  if (sig.authUserId) node.authUserId = sig.authUserId;
+  if (sig.fingerprint) node.fingerprint = sig.fingerprint;
+
+  // Priority 1: stitch by authenticated identity (strongest signal).
+  if (node.authUserId) {
+    for (const other of g.nodes.values()) {
+      if (other.authUserId === node.authUserId && other.resolvedUserId !== node.resolvedUserId) {
+        // Absorb into the lexicographically smaller id for determinism.
+        const [into, from] =
+          node.resolvedUserId < other.resolvedUserId
+            ? [node.resolvedUserId, other.resolvedUserId]
+            : [other.resolvedUserId, node.resolvedUserId];
+        mergeClusters(g, from, into, "auth");
+      }
+    }
+  }
+
+  // Priority 3: stitch by device fingerprint (best-effort fallback). Skip when
+  // an auth-id already pins the cluster to avoid overriding a stronger signal.
+  if (node.fingerprint && !node.authUserId) {
+    for (const other of g.nodes.values()) {
+      if (
+        other.fingerprint === node.fingerprint &&
+        !other.authUserId &&
+        other.resolvedUserId !== node.resolvedUserId
+      ) {
+        const [into, from] =
+          node.resolvedUserId < other.resolvedUserId
+            ? [node.resolvedUserId, other.resolvedUserId]
+            : [other.resolvedUserId, node.resolvedUserId];
+        mergeClusters(g, from, into, "fingerprint");
+      }
+    }
+  }
+
+  return {
+    anonId: node.anonId,
+    resolvedUserId: node.resolvedUserId,
+    authUserId: node.authUserId,
+    fingerprint: node.fingerprint,
+  };
+}
+
+/**
+ * Phase 3: resolve a known anonId to its canonical join key. Falls back to a
+ * freshly-derived canonical id for unseen anonIds (does not mutate the graph).
+ */
+export function resolveUserId(anonId: string): string {
+  const g = getStore().identity;
+  return g.nodes.get(anonId)?.resolvedUserId ?? canonical(anonId);
+}
+
+/**
+ * Phase 2 batch job: re-run stitching across all known nodes. Idempotent and
+ * auditable — safe to schedule repeatedly. Returns the number of merges
+ * performed during this run.
+ */
+export function runIdentityStitchJob(): number {
+  const g = getStore().identity;
+  const before = g.merges.length;
+  // Replaying each node's signal converges the graph deterministically.
+  for (const node of [...g.nodes.values()]) {
+    recordIdentitySignal({
+      anonId: node.anonId,
+      authUserId: node.authUserId,
+      fingerprint: node.fingerprint,
+    });
+  }
+  return g.merges.length - before;
+}
+
+/**
+ * GDPR/CCPA right-to-erasure: remove all nodes belonging to the cluster that
+ * `anonId` resolves to, and record the erasure in the audit log.
+ */
+export function eraseIdentity(anonId: string): number {
+  const g = getStore().identity;
+  const node = g.nodes.get(anonId);
+  if (!node) return 0;
+  const cluster = node.resolvedUserId;
+  let removed = 0;
+  for (const [key, n] of [...g.nodes.entries()]) {
+    if (n.resolvedUserId === cluster) {
+      g.nodes.delete(key);
+      removed++;
+    }
+  }
+  g.merges.push({
+    at: new Date().toISOString(),
+    from: cluster,
+    into: "ERASED",
+    reason: "auth",
+  });
+  return removed;
 }
