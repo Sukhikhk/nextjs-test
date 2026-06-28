@@ -19,6 +19,7 @@ import {
   IconTrendingUp,
 } from "@/components/icons";
 import { cn, fmtMoney } from "@/lib/utils";
+import { trackActivation } from "@/lib/analytics";
 
 const EMAIL_RE = /^[a-zA-Z0-9._-]+@[a-zA-Z0-9-]+\.[a-zA-Z]{2,3}$/;
 
@@ -161,6 +162,15 @@ export default function DemoPage() {
         | null;
       if (res.ok && data?.reference) {
         setReference(data.reference);
+        // Phase 1 instrumentation: first demo-request submission is the
+        // canonical activation event (leading indicator for Day-7 retention).
+        // Best-effort and consent-gated; never blocks the success flow.
+        trackActivation({
+          teamSize: teamSize || undefined,
+          industry: industry || undefined,
+          products: selected,
+          reference: data.reference,
+        });
       } else {
         setServerError(data?.error ?? "Something went wrong. Please try again.");
       }

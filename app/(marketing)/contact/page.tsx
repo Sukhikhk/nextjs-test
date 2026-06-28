@@ -18,6 +18,7 @@ import {
   IconMapPin,
 } from "@/components/icons";
 import { fmtDateTime } from "@/lib/utils";
+import { trackEvent } from "@/lib/analytics";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -107,6 +108,10 @@ export default function ContactPage() {
         | null;
       if (res.ok && data?.id && data.receivedAt) {
         setSuccess({ id: data.id, receivedAt: data.receivedAt });
+        // Phase 1 instrumentation: contact submission is tracked as a
+        // *candidate* activation signal for the June 22 cohort comparison,
+        // but is NOT the canonical activation event (see lib/analytics.ts).
+        trackEvent("contact_message_submitted", { topic });
       } else {
         setServerError(data?.error ?? "Something went wrong. Please try again.");
       }
