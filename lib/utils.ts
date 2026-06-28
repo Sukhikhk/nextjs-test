@@ -127,3 +127,101 @@ export function newAnonId(): string {
       : Math.random().toString(16).slice(2) + Date.now().toString(16);
   return "anon_" + rnd.replace(/-/g, "");
 }
+
+/* --------------------------- Onboarding utilities -------------------------- */
+// First-visit detection + a dependency-free analytics emitter for the
+// onboarding funnel. Kept here so both the overlay component and any future
+// server-rendered surface share one definition.
+
+/**
+ * Persistent first-visit marker. Deliberately a long-lived first-party cookie
+ * (NOT sessionStorage) so a returning user on the same device/browser is not
+ * re-onboarded. 365-day TTL mirrors the identity cookie.
+ */
+export const ONBOARDING_COOKIE = "ks_onboarded";
+export const ONBOARDING_COOKIE_TTL_DAYS = 365;
+
+export type OnboardingEventName =
+  | "onboarding_started"
+  | "aha_moment_reached"
+  | "onboarding_completed"
+  | "onboarding_skipped";
+
+/**
+ * Returns true the first time a given device/browser is seen (no marker yet).
+ * Reading is side-effect free; call `markOnboardingSeen()` once the flow has
+ * been shown so it does not reappear on the next visit.
+ */
+export function isFirstVisit(): boolean {
+  if (typeof document === "undefined") return false;
+  return readCookie(ONBOARDING_COOKIE) === null;
+}
+
+/** Persist the first-visit marker so onboarding is shown at most once. */
+export function markOnboardingSeen(): void {
+  writeCookie(ONBOARDING_COOKIE, "1", ONBOARDING_COOKIE_TTL_DAYS);
+}
+
+/**
+ * Resolve the persistent anon id for attribution, minting+persisting one when
+ * absent. Mirrors the APDL identity cookie so onboarding events join cleanly
+ * to the identity graph during Phase 3 resolution.
+ */
+export function ensureAnonId(): string {
+  const existing = readCookie(IDENTITY_COOKIE);
+  if (existing) return existing;
+  const fresh = newAnonId();
+  writeCookie(IDENTITY_COOKIE, fresh, IDENTITY_COOKIE_TTL_DAYS);
+  return fresh;
+}
+
+/**
+ * Emit an onboarding analytics event. Fire-and-forget: posts to the dedicated
+ * funnel endpoint (which stamps a monotonic server-side sequence to guard the
+ * known non-monotonic-count issue) and also forwards to the APDL global when
+ * present. Never throws; safe to call from event handlers.
+ */
+export function emitOnboardingEvent(
+  name: OnboardingEventName,
+  props: Record<string, unknown> = {}
+): void {
+  if (typeof window === "undefined") return;
+
+  const anonId = ensureAnonId();
+  const payload = {
+    event: name,
+    anonId,
+    ts: new Date().toISOString(),
+    props,
+  };
+
+  // Forward to the in-page analytics layer if it has been initialised.
+  try {
+    const w = window as unknown as {
+      apdl?: { track?: (n: string, p?: Record<string, unknown>) => void };
+    };
+    w.apdl?.track?.(name, { anonId, ...props });
+  } catch {
+    /* analytics layer is best-effort; never block the UI */
+  }
+
+  // Persist server-side for the onboarding funnel.
+  try {
+    const body = JSON.stringify(payload);
+    if (typeof navigator !== "undefined" && "sendBeacon" in navigator) {
+      navigator.sendBeacon(
+        "/api/onboarding",
+        new Blob([body], { type: "application/json" })
+      );
+    } else {
+      void fetch("/api/onboarding", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body,
+        keepalive: true,
+      });
+    }
+  } catch {
+    /* funnel logging is best-effort */
+  }
+}
