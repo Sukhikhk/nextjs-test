@@ -96,6 +96,87 @@ export type Incident = {
 
 export type SessionUser = { email: string; name: string; org: string };
 
+/* --------------------------- Anomaly detection --------------------------- */
+// Telemetry-hygiene primitives. Design principles, in order of priority:
+//   1. Raw events are NEVER hard-deleted. Quarantine preserves them for audit.
+//   2. Exclusions are ALWAYS reversible and ALWAYS logged with a rationale.
+//   3. Detection (statistical + behavioral) only FLAGS. It never auto-excludes.
+//      Confirming an exclusion is an explicit, human-gated action so that a
+//      false-positive heuristic can't silently drop a real user from analytics.
+// The blocklist is keyed on BOTH user_id and anonymous_id to survive identity
+// fragmentation (see feat_persistent-user-identity-resolution).
+
+export type IngestEvent = {
+  id: string;
+  userId: string | null; // resolved stable identity, when known
+  anonymousId: string; // always present; pre-resolution device/session id
+  eventType: string;
+  target: string | null; // e.g. the object acted upon, for repeated-target detection
+  at: string; // ISO timestamp of the event
+  quarantined: boolean; // true => preserved but excluded from analytics
+};
+
+export type AnomalyReason =
+  | "statistical_3sigma" // per-event-type rate > mean + 3σ across cohort
+  | "uniform_timing" // suspiciously regular inter-event intervals
+  | "repeated_identical_target" // same target hit far more than cohort norm
+  | "event_type_cessation"; // one event type stops while others continue
+
+// A flag is a *finding*, not an action. It records why detection is suspicious.
+// Flags never mutate event/analytics state on their own.
+export type AnomalyFlag = {
+  id: string;
+  userId: string | null;
+  anonymousId: string;
+  eventType: string | null; // null when the finding is cross-event-type
+  reason: AnomalyReason;
+  detail: string; // human-readable explanation of the statistic/pattern
+  score: number; // e.g. number of σ above mean, or a pattern confidence
+  createdAt: string;
+  reviewed: boolean; // set true once a human dispositions it
+};
+
+// A blocklist entry excludes a confirmed non-organic identity from future
+// pipeline runs and from query-time analytics. Reversible via `active`.
+export type BlocklistEntry = {
+  id: string;
+  userId: string | null;
+  anonymousId: string | null;
+  rationale: string; // why this identity was confirmed non-organic
+  flagIds: string[]; // the findings that supported the decision
+  createdAt: string;
+  createdBy: string; // actor (human reviewer) who confirmed the exclusion
+  active: boolean; // false => exclusion reversed; kept for the audit trail
+};
+
+// Append-only compliance record of every exclusion-related action.
+export type AuditEntry = {
+  id: string;
+  at: string;
+  action:
+    | "flag_raised"
+    | "events_quarantined"
+    | "exclusion_confirmed"
+    | "exclusion_reversed"
+    | "quarantine_released";
+  actor: string; // "system" for automated detection, or a reviewer identity
+  userId: string | null;
+  anonymousId: string | null;
+  rationale: string;
+  metadata: Record<string, unknown>;
+};
+
+type AnomalyStore = {
+  events: IngestEvent[]; // raw event log; quarantined ones stay here, flagged
+  flags: AnomalyFlag[]; // detection findings awaiting/with review
+  blocklist: BlocklistEntry[]; // active + reversed exclusions (full history)
+  auditLog: AuditEntry[]; // append-only; never mutated or deleted
+  // Sample-size guard: 3σ is meaningless on tiny cohorts and produces false
+  // positives. Statistical flagging is skipped below this many events.
+  minCohortSampleSize: number;
+  lastRunAt: string | null;
+};
+
 type Store = {
   transactions: Transaction[];
   invoices: Invoice[];
@@ -115,6 +196,7 @@ type Store = {
   demoRequests: Record<string, unknown>[];
   subscribers: string[];
   counters: { invoice: number; demo: number; contact: number };
+  anomaly: AnomalyStore;
 };
 
 function mulberry32(seed: number) {
@@ -635,6 +717,24 @@ function seedBalanceHistory(): number[] {
   return out;
 }
 
+/* --------------------------- Anomaly detection --------------------------- */
+
+function seedAnomaly(): AnomalyStore {
+  // Seeded empty: there is no real event stream in this demo repo, and seeding
+  // fake "non-organic" users would bake in unreviewed exclusions. Events,
+  // flags, blocklist entries, and audit records accrue only through the
+  // explicit API. minCohortSampleSize guards against 3σ false positives on
+  // small cohorts; raise it as real dataset scale grows.
+  return {
+    events: [],
+    flags: [],
+    blocklist: [],
+    auditLog: [],
+    minCohortSampleSize: 30,
+    lastRunAt: null,
+  };
+}
+
 /* ---------------------------------- Store -------------------------------- */
 
 function seedStore(): Store {
@@ -669,6 +769,7 @@ function seedStore(): Store {
     demoRequests: [],
     subscribers: [],
     counters: { invoice: 46, demo: 1041, contact: 311 },
+    anomaly: seedAnomaly(),
   };
 }
 
