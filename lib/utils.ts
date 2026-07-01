@@ -198,8 +198,24 @@ export function getReferrerSource(): ReferrerSource {
 // does NOT read `window.apdl` / any array data layer — pushing there lands on
 // no backend. `APDL.init()` is an idempotent, SSR-safe singleton that reuses
 // the client bootstrapped in components/APDLInit.tsx (keyed by the env client
-// key), so calling it here reuses that client rather than opening a new one.
-// See APDL_SDK_JS.md.
+// key), so calling it here with the same env config resolves to that SAME
+// instance rather than opening a new one. See APDL_SDK_JS.md.
+
+/**
+ * Resolve the app's shared APDL client, or null if it can't be initialised
+ * (server, or env not configured — matching APDLInit's own guard).
+ *
+ * The published SDK types require a config argument to `APDL.init()`, so we
+ * pass the same env-derived config APDLInit uses. init() is idempotent (keyed
+ * by client key) so this returns the already-bootstrapped singleton.
+ */
+function getApdlClient(): ReturnType<typeof APDL.init> | null {
+  if (typeof window === "undefined") return null;
+  const endpoint = process.env.NEXT_PUBLIC_APDL_URL;
+  const clientKey = process.env.NEXT_PUBLIC_APDL_CLIENT_KEY;
+  if (!endpoint || !clientKey) return null;
+  return APDL.init({ endpoint, auth: { clientKey } });
+}
 
 /** Standard segmentation dimensions attached to every event. */
 function segmentationProps(): Record<string, unknown> {
@@ -225,7 +241,8 @@ export function trackEvent(event: string, props: Record<string, unknown> = {}): 
   if (!hasAnalyticsConsent()) return;
   try {
     // Reuse the app's env-configured client (idempotent singleton).
-    const client = APDL.init();
+    const client = getApdlClient();
+    if (!client) return;
     client.track(event, {
       ts: Date.now(),
       ...segmentationProps(),
