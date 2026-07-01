@@ -13,6 +13,7 @@ import {
   Tabs,
 } from "@/components/ui";
 import { Donut, LineChart, Sparkline } from "@/components/charts";
+import { PipelineHealthBanner } from "@/components/pipeline-health-banner";
 import {
   IconAlert,
   IconDownload,
@@ -246,6 +247,10 @@ export default function OverviewPage() {
 
   return (
     <div className="space-y-6">
+      {/* Pipeline health — surfaced BEFORE any behavioral analytics so viewers
+          don't analyze corrupted data. */}
+      <PipelineHealthBanner />
+
       {/* Heading row */}
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div>

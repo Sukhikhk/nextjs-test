@@ -2,6 +2,15 @@
 // HMR via globalThis); mutations persist until restart. Never import from
 // client components — access it through the /api routes.
 
+import {
+  runHealthCheck,
+  defaultAlertSink,
+  type AnalyticsEvent,
+  type HealthSnapshot,
+  type AlertSink,
+  type RunHealthOptions,
+} from "@/lib/pipeline-health";
+
 export type Transaction = {
   id: string;
   date: string;
@@ -147,6 +156,8 @@ type Store = {
   subscribers: string[];
   counters: { invoice: number; demo: number; contact: number };
   identity: IdentityGraph;
+  analyticsEvents: AnalyticsEvent[];
+  healthSnapshots: HealthSnapshot[];
 };
 
 function mulberry32(seed: number) {
@@ -667,6 +678,60 @@ function seedBalanceHistory(): number[] {
   return out;
 }
 
+/* --------------------------- Analytics events ---------------------------- */
+// Deterministic synthetic event log so the health monitor and dashboard have
+// data to operate on before a real analytics event stream is wired in.
+// Includes a recent canary heartbeat to exercise the end-to-end check.
+
+function seedAnalyticsEvents(): AnalyticsEvent[] {
+  const rand = mulberry32(555);
+  const eventNames = [
+    "page_view",
+    "hero_cta_click",
+    "signup_start",
+    "demo_request",
+    "dashboard_view",
+    "export_csv",
+  ];
+  const out: AnalyticsEvent[] = [];
+  // 14 days of behavioral events across a rotating pool of resolved users.
+  for (let day = 13; day >= 0; day--) {
+    const dailyUsers = 20 + Math.floor(rand() * 15);
+    for (let u = 0; u < dailyUsers; u++) {
+      const userId = `u_seed_${(day * 37 + u) % 90}`;
+      const bursts = 1 + Math.floor(rand() * 4);
+      for (let b = 0; b < bursts; b++) {
+        out.push({
+          event: eventNames[Math.floor(rand() * eventNames.length)],
+          userId,
+          at: daysAgo(day + rand() * 0.9),
+          env: "production",
+          internal: false,
+        });
+      }
+    }
+  }
+  // A couple of internal/test users that should be filtered out before checks.
+  for (let i = 0; i < 6; i++) {
+    out.push({
+      event: "dashboard_view",
+      userId: `u_internal_${i}`,
+      at: daysAgo(rand() * 6),
+      env: "production",
+      internal: true,
+    });
+  }
+  // Recent canary heartbeat (synthetic, internal) — proves end-to-end ingest.
+  out.push({
+    event: "pipeline_heartbeat",
+    userId: "u_canary",
+    at: daysAgo(0.01),
+    env: "production",
+    internal: true,
+  });
+  return out;
+}
+
 /* ---------------------------------- Store -------------------------------- */
 
 function seedStore(): Store {
@@ -702,6 +767,8 @@ function seedStore(): Store {
     subscribers: [],
     counters: { invoice: 46, demo: 1041, contact: 311 },
     identity: { nodes: new Map(), merges: [] },
+    analyticsEvents: seedAnalyticsEvents(),
+    healthSnapshots: [],
   };
 }
 
@@ -715,6 +782,66 @@ export function getStore(): Store {
     globalThis.__keelstoneStore = seedStore();
   }
   return globalThis.__keelstoneStore;
+}
+
+/* -------------------------- Analytics ingestion -------------------------- */
+
+/** Append an analytics event to the log (used by ingestion + canary). */
+export function recordAnalyticsEvent(ev: AnalyticsEvent): void {
+  getStore().analyticsEvents.push(ev);
+}
+
+/**
+ * Emit the synthetic canary/heartbeat event from a known internal source.
+ * A scheduler should call this at the start of each ingestion cycle; the
+ * subsequent health check then confirms it was received end-to-end.
+ */
+export function recordCanaryHeartbeat(env = "production"): AnalyticsEvent {
+  const ev: AnalyticsEvent = {
+    event: "pipeline_heartbeat",
+    userId: "u_canary",
+    at: new Date().toISOString(),
+    env,
+    internal: true,
+  };
+  recordAnalyticsEvent(ev);
+  return ev;
+}
+
+/**
+ * Run one health-check cycle: compute a snapshot from the current event log,
+ * persist it (bounded history), and fire the alert sink. Idempotent-friendly —
+ * safe to call after every ingestion cycle. Returns the new snapshot.
+ */
+export function runPipelineHealthCycle(
+  opts: RunHealthOptions & { alertSink?: AlertSink; env?: string } = {}
+): HealthSnapshot {
+  const store = getStore();
+  const prevSnapshot =
+    store.healthSnapshots[store.healthSnapshots.length - 1] ?? null;
+
+  const snapshot = runHealthCheck(store.analyticsEvents, {
+    ...opts,
+    prevSnapshot,
+  });
+
+  store.healthSnapshots.push(snapshot);
+  // Keep history bounded to avoid unbounded growth in the in-memory store.
+  if (store.healthSnapshots.length > 50) {
+    store.healthSnapshots.splice(0, store.healthSnapshots.length - 50);
+  }
+
+  (opts.alertSink ?? defaultAlertSink)(snapshot);
+  return snapshot;
+}
+
+/** Latest persisted health snapshot, computing one on first access. */
+export function getLatestHealthSnapshot(): HealthSnapshot {
+  const store = getStore();
+  if (store.healthSnapshots.length === 0) {
+    return runPipelineHealthCycle();
+  }
+  return store.healthSnapshots[store.healthSnapshots.length - 1];
 }
 
 /* ----------------------- Identity resolution service ---------------------- */
