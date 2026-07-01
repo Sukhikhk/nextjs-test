@@ -20,6 +20,11 @@ import {
   IconSearch,
 } from "@/components/icons";
 import { cn, fmtDate, fmtMoney } from "@/lib/utils";
+import {
+  evaluateSampleSize,
+  SAMPLE_SIZE_THRESHOLDS,
+  type MetricKind,
+} from "@/lib/store";
 
 type Metrics = {
   totalBalance: number;
@@ -57,6 +62,47 @@ const RANGE_TABS = [
   { id: "6", label: "6M" },
   { id: "12", label: "12M" },
 ];
+
+/**
+ * Data-quality guardrail: warn (directly in the dashboard) when a metric's
+ * sample size falls below the versioned minimum, so the team does not act on
+ * statistically unreliable signals. Thresholds live in `lib/store` and are
+ * configurable/versioned; the governance runbook is linked for context.
+ */
+function SampleSizeWarning({
+  kind,
+  n,
+  className,
+}: {
+  kind: MetricKind;
+  n: number;
+  className?: string;
+}) {
+  const evaluation = evaluateSampleSize(kind, n);
+  if (!evaluation.belowThreshold) return null;
+  return (
+    <div
+      role="alert"
+      className={cn(
+        "flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800",
+        className
+      )}
+    >
+      <IconAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
+      <span>
+        Below data-quality threshold: n={evaluation.n} of {evaluation.minimum}{" "}
+        required ({SAMPLE_SIZE_THRESHOLDS.labels[kind]}). This signal is not
+        reliable enough for a product decision.{" "}
+        <a
+          href="/docs/data-governance.md"
+          className="font-medium underline underline-offset-2 hover:text-amber-900"
+        >
+          Data governance standards
+        </a>
+      </span>
+    </div>
+  );
+}
 
 function signedAmount(amount: number, currency: string) {
   const negative = amount < 0;
@@ -395,6 +441,10 @@ export default function OverviewPage() {
             Export CSV
           </Button>
         </div>
+
+        {/* Data-quality guardrail: warn when the current (filtered) sample is
+            too small to draw a reliable funnel-style conclusion from. */}
+        <SampleSizeWarning kind="funnel" n={filtered.length} className="mt-4" />
 
         <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <div className="relative lg:col-span-2">

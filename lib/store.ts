@@ -105,6 +105,11 @@ export type SessionUser = { email: string; name: string; org: string };
  *   (2) the anonId itself is the persistent first-party cookie (Phase 1)
  *   (3) fingerprint — coarse device hint, last-resort stitch signal
  * `resolvedUserId` is the canonical cluster id (Phase 3 join key).
+ *
+ * `internal` marks the identity as belonging to a team member / QA / bot
+ * account. It is instrumented at the SDK level (and at account creation) so
+ * that internal traffic can be excluded from analytics AT QUERY TIME while
+ * still being reviewable in a dedicated internal-only view.
  */
 export type IdentityNode = {
   anonId: string;
@@ -113,6 +118,7 @@ export type IdentityNode = {
   fingerprint?: string;
   firstSeen: string;
   lastSeen: string;
+  internal?: boolean;
 };
 
 export type IdentityMerge = {
@@ -126,6 +132,105 @@ export type IdentityGraph = {
   nodes: Map<string, IdentityNode>; // keyed by anonId
   merges: IdentityMerge[]; // append-only audit log
 };
+
+/* ------------------------- Internal traffic policy ------------------------ */
+
+/**
+ * Persistent blocklist of KNOWN internal traffic. Applied as a default filter
+ * across analytics queries (see `filterInternalTraffic` / `isInternalIdentity`).
+ *
+ * NOTE: this is applied at QUERY time, not ingestion time, so internal sessions
+ * remain available for QA review in a separate internal-only view.
+ *
+ * IMPORTANT (gated): the concrete population of these lists depends on the
+ * one-time audit of internal user IDs and QA accounts named in the proposal's
+ * dependencies. Until that audit is agreed, these seed lists are intentionally
+ * EMPTY — do not fabricate internal IDs here. Populate via the audit and/or the
+ * account-creation tagging path (`markIdentityInternal`).
+ *
+ * Primary mechanism is user-ID / fingerprint tagging. IP ranges are a
+ * best-effort secondary signal only — unreliable for remote teams on VPNs or
+ * dynamic IPs (see technical considerations).
+ */
+export type InternalTraffic = {
+  version: number;
+  updatedAt: string;
+  userIds: Set<string>; // resolvedUserId or authUserId values
+  fingerprints: Set<string>;
+  ipCidrs: string[]; // e.g. "10.0.0.0/8" — secondary signal only
+};
+
+function seedInternalTraffic(): InternalTraffic {
+  return {
+    version: 1,
+    updatedAt: new Date().toISOString(),
+    // TODO(audit): populate from the one-time internal/QA account audit.
+    userIds: new Set<string>(),
+    fingerprints: new Set<string>(),
+    ipCidrs: [],
+  };
+}
+
+/* --------------------- Analytics data-quality thresholds ------------------ */
+
+/**
+ * Minimum sample sizes required before a metric may drive a product decision.
+ * Versioned + configurable so thresholds can be tightened as the user base
+ * grows (per technical considerations). Values reflect the proposal defaults;
+ * final numbers are gated on product/eng leadership sign-off.
+ */
+export type MetricKind = "funnel" | "retention" | "abTest";
+
+export type SampleSizeThresholds = {
+  version: number;
+  /** Minimum n by metric kind. For abTest the minimum is PER VARIANT. */
+  minimums: Record<MetricKind, number>;
+  /** Human-readable basis for each threshold, surfaced in the dashboard. */
+  labels: Record<MetricKind, string>;
+};
+
+export const SAMPLE_SIZE_THRESHOLDS: SampleSizeThresholds = {
+  version: 1,
+  minimums: {
+    funnel: 50, // top-of-funnel
+    retention: 100, // cohort
+    abTest: 200, // per variant
+  },
+  labels: {
+    funnel: "top-of-funnel",
+    retention: "cohort",
+    abTest: "per variant",
+  },
+};
+
+export type SampleSizeEvaluation = {
+  kind: MetricKind;
+  n: number;
+  minimum: number;
+  version: number;
+  /** True when n is below the minimum and the metric is unreliable. */
+  belowThreshold: boolean;
+  message: string;
+};
+
+/**
+ * Evaluate a sample size against the versioned threshold for its metric kind.
+ * Pure + deterministic so it can be reused by the dashboard and unit tests.
+ */
+export function evaluateSampleSize(
+  kind: MetricKind,
+  n: number,
+  thresholds: SampleSizeThresholds = SAMPLE_SIZE_THRESHOLDS
+): SampleSizeEvaluation {
+  const minimum = thresholds.minimums[kind];
+  const label = thresholds.labels[kind];
+  const belowThreshold = n < minimum;
+  const message = belowThreshold
+    ? `Sample size n=${n} is below the minimum of ${minimum} (${label}). ` +
+      `This result is statistically unreliable — do not use it to make a product decision.`
+    : `Sample size n=${n} meets the minimum of ${minimum} (${label}).`;
+  return { kind, n, minimum, version: thresholds.version, belowThreshold, message };
+}
 
 type Store = {
   transactions: Transaction[];
@@ -147,6 +252,7 @@ type Store = {
   subscribers: string[];
   counters: { invoice: number; demo: number; contact: number };
   identity: IdentityGraph;
+  internalTraffic: InternalTraffic;
 };
 
 function mulberry32(seed: number) {
@@ -702,6 +808,7 @@ function seedStore(): Store {
     subscribers: [],
     counters: { invoice: 46, demo: 1041, contact: 311 },
     identity: { nodes: new Map(), merges: [] },
+    internalTraffic: seedInternalTraffic(),
   };
 }
 
@@ -726,6 +833,8 @@ export type IdentitySignal = {
   anonId: string;
   authUserId?: string;
   fingerprint?: string;
+  /** SDK-level internal-user flag (team member / QA / bot). */
+  internal?: boolean;
 };
 
 export type ResolvedIdentity = {
@@ -733,6 +842,7 @@ export type ResolvedIdentity = {
   resolvedUserId: string;
   authUserId?: string;
   fingerprint?: string;
+  internal?: boolean;
 };
 
 const canonical = (s: string) => "u_" + s;
@@ -779,6 +889,9 @@ export function recordIdentitySignal(sig: IdentitySignal): ResolvedIdentity {
   }
   if (sig.authUserId) node.authUserId = sig.authUserId;
   if (sig.fingerprint) node.fingerprint = sig.fingerprint;
+  // Internal flag is sticky: once tagged internal, an identity stays internal
+  // for the life of the cluster (mirrors account-creation tagging).
+  if (sig.internal) node.internal = true;
 
   // Priority 1: stitch by authenticated identity (strongest signal).
   if (node.authUserId) {
@@ -817,6 +930,7 @@ export function recordIdentitySignal(sig: IdentitySignal): ResolvedIdentity {
     resolvedUserId: node.resolvedUserId,
     authUserId: node.authUserId,
     fingerprint: node.fingerprint,
+    internal: node.internal,
   };
 }
 
@@ -843,6 +957,7 @@ export function runIdentityStitchJob(): number {
       anonId: node.anonId,
       authUserId: node.authUserId,
       fingerprint: node.fingerprint,
+      internal: node.internal,
     });
   }
   return g.merges.length - before;
@@ -871,4 +986,153 @@ export function eraseIdentity(anonId: string): number {
     reason: "auth",
   });
   return removed;
+}
+
+/* ------------------- Internal traffic exclusion (query-time) -------------- */
+// Applied by the analytics query layer as a DEFAULT filter. Internal sessions
+// are still ingested (so they can be reviewed in an internal-only QA view) but
+// are excluded from the metrics that drive product decisions.
+
+/** Convert an IPv4 address to a 32-bit unsigned integer, or null if invalid. */
+function ipv4ToInt(ip: string): number | null {
+  const parts = ip.trim().split(".");
+  if (parts.length !== 4) return null;
+  let acc = 0;
+  for (const part of parts) {
+    if (!/^\d+$/.test(part)) return null;
+    const n = Number(part);
+    if (n < 0 || n > 255) return null;
+    acc = acc * 256 + n;
+  }
+  return acc >>> 0;
+}
+
+/** True when `ip` falls inside the given CIDR block (IPv4 only). */
+export function ipInCidr(ip: string, cidr: string): boolean {
+  const [range, bitsRaw] = cidr.split("/");
+  const bits = Number(bitsRaw);
+  if (!Number.isInteger(bits) || bits < 0 || bits > 32) return false;
+  const ipInt = ipv4ToInt(ip);
+  const rangeInt = ipv4ToInt(range);
+  if (ipInt === null || rangeInt === null) return false;
+  if (bits === 0) return true;
+  const mask = bits === 32 ? 0xffffffff : (~((1 << (32 - bits)) - 1)) >>> 0;
+  return (ipInt & mask) === (rangeInt & mask);
+}
+
+/**
+ * An analytics record carries whatever identifying signals the pipeline has.
+ * Any one matching the blocklist marks the record as internal.
+ */
+export type AnalyticsRecord = {
+  resolvedUserId?: string;
+  authUserId?: string;
+  anonId?: string;
+  fingerprint?: string;
+  ip?: string;
+};
+
+/**
+ * Decide whether a single analytics record is internal traffic. Primary signal
+ * is user-ID / fingerprint tagging (robust); IP is a best-effort fallback.
+ */
+export function isInternalIdentity(
+  rec: AnalyticsRecord,
+  policy: InternalTraffic = getStore().internalTraffic
+): boolean {
+  // 1) Identity graph flag (set at SDK / account-creation time) — most robust.
+  const g = getStore().identity;
+  const candidates = [rec.anonId, rec.resolvedUserId, rec.authUserId].filter(
+    (v): v is string => typeof v === "string"
+  );
+  for (const key of candidates) {
+    const node = g.nodes.get(key);
+    if (node?.internal) return true;
+  }
+  for (const node of g.nodes.values()) {
+    if (
+      node.internal &&
+      (node.resolvedUserId === rec.resolvedUserId ||
+        node.authUserId === rec.authUserId)
+    ) {
+      return true;
+    }
+  }
+
+  // 2) Explicit blocklist by user id.
+  if (rec.resolvedUserId && policy.userIds.has(rec.resolvedUserId)) return true;
+  if (rec.authUserId && policy.userIds.has(rec.authUserId)) return true;
+  if (rec.anonId && policy.userIds.has(rec.anonId)) return true;
+
+  // 3) Blocklist by device fingerprint.
+  if (rec.fingerprint && policy.fingerprints.has(rec.fingerprint)) return true;
+
+  // 4) Best-effort IP range match (unreliable for VPN / dynamic IPs).
+  if (rec.ip) {
+    for (const cidr of policy.ipCidrs) {
+      if (ipInCidr(rec.ip, cidr)) return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Default query-time filter: drop internal-traffic records from an analytics
+ * dataset. Use `keepInternalOnly` for the separate internal-only QA view.
+ */
+export function filterInternalTraffic<T extends AnalyticsRecord>(
+  records: T[],
+  opts: { keepInternalOnly?: boolean; policy?: InternalTraffic } = {}
+): T[] {
+  const policy = opts.policy ?? getStore().internalTraffic;
+  return records.filter((r) => {
+    const internal = isInternalIdentity(r, policy);
+    return opts.keepInternalOnly ? internal : !internal;
+  });
+}
+
+/**
+ * Tag an identity as internal (team member / QA / bot). Call this from the
+ * account-creation path so new internal accounts are excluded automatically,
+ * and from the SDK when the internal flag is set.
+ */
+export function markIdentityInternal(sig: IdentitySignal): ResolvedIdentity {
+  return recordIdentitySignal({ ...sig, internal: true });
+}
+
+/**
+ * Add entries to the persistent internal-traffic blocklist and bump its
+ * version + updatedAt. Populated from the one-time internal/QA account audit.
+ */
+export function addInternalTrafficEntries(entries: {
+  userIds?: string[];
+  fingerprints?: string[];
+  ipCidrs?: string[];
+}): InternalTraffic {
+  const it = getStore().internalTraffic;
+  let changed = false;
+  for (const id of entries.userIds ?? []) {
+    if (!it.userIds.has(id)) {
+      it.userIds.add(id);
+      changed = true;
+    }
+  }
+  for (const fp of entries.fingerprints ?? []) {
+    if (!it.fingerprints.has(fp)) {
+      it.fingerprints.add(fp);
+      changed = true;
+    }
+  }
+  for (const cidr of entries.ipCidrs ?? []) {
+    if (!it.ipCidrs.includes(cidr)) {
+      it.ipCidrs.push(cidr);
+      changed = true;
+    }
+  }
+  if (changed) {
+    it.version += 1;
+    it.updatedAt = new Date().toISOString();
+  }
+  return it;
 }
