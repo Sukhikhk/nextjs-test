@@ -127,6 +127,62 @@ export type IdentityGraph = {
   merges: IdentityMerge[]; // append-only audit log
 };
 
+/* --------------------------- Traffic quality ----------------------------- */
+// Automated traffic-quality pipeline — Phase 1: retroactive exclusion.
+//
+// Exclusions are a PARAMETERIZED LIST consumed by the query/metrics layer, not
+// raw event deletion, so a marked user is filtered out of every derived metric
+// (funnels, retention cohorts, engagement averages) consistently and can be
+// un-excluded without data loss. Keys are canonical resolved user ids so an
+// exclusion follows identity merges rather than being stranded on one anonId.
+//
+// TODO(Phase 2): real-time detection rules — sub-100ms inter-event intervals,
+//   >10x-median event-per-user ratio, bot user-agent signatures. Requires a raw
+//   event log (user id, ms timestamp, user-agent, IP) that does not yet exist
+//   in this store, plus a maintained UA blocklist (e.g. crawlerdetect) added to
+//   package.json + lockfile before it can be imported.
+// TODO(Phase 3): traffic-quality dashboard (per-user event ratios, session
+//   timing distributions, IP/UA anomaly scores).
+// TODO(data-eng): the reported non-monotonic snapshot count (331 → 302) must be
+//   investigated before any pipeline change, to avoid masking a pre-existing
+//   deletion/reprocessing issue.
+
+export type ExclusionReason = "bot" | "internal" | "fraud" | "other";
+
+export type TrafficExclusion = {
+  userId: string; // canonical resolved user id (join key)
+  excluded: boolean;
+  reason: ExclusionReason;
+  note?: string;
+  actor: string; // analyst / system that made the call
+  at: string; // ISO timestamp of the last change
+};
+
+export type TrafficExclusionAudit = {
+  at: string;
+  userId: string;
+  excluded: boolean;
+  reason: ExclusionReason;
+  actor: string;
+  note?: string;
+};
+
+export type TrafficQuality = {
+  // keyed by canonical resolved user id
+  exclusions: Map<string, TrafficExclusion>;
+  audit: TrafficExclusionAudit[]; // append-only
+};
+
+// The 5 known anomalous user IDs (Phase 1 hotfix seed). Stored as canonical
+// resolved user ids so they match whatever the identity graph resolves to.
+export const KNOWN_ANOMALOUS_USER_IDS: readonly string[] = [
+  "u_anom_0001",
+  "u_anom_0002",
+  "u_anom_0003",
+  "u_anom_0004",
+  "u_anom_0005",
+];
+
 type Store = {
   transactions: Transaction[];
   invoices: Invoice[];
@@ -147,6 +203,7 @@ type Store = {
   subscribers: string[];
   counters: { invoice: number; demo: number; contact: number };
   identity: IdentityGraph;
+  trafficQuality: TrafficQuality;
 };
 
 function mulberry32(seed: number) {
@@ -667,6 +724,34 @@ function seedBalanceHistory(): number[] {
   return out;
 }
 
+/* ---------------------------- Traffic quality seed ------------------------ */
+
+function seedTrafficQuality(): TrafficQuality {
+  const now = new Date().toISOString();
+  const exclusions = new Map<string, TrafficExclusion>();
+  const audit: TrafficExclusionAudit[] = [];
+  // Phase 1 hotfix: pre-mark the 5 known anomalous user IDs as non-organic.
+  for (const userId of KNOWN_ANOMALOUS_USER_IDS) {
+    exclusions.set(userId, {
+      userId,
+      excluded: true,
+      reason: "bot",
+      note: "Seeded Phase 1 known-anomalous user (manual session validation).",
+      actor: "system:phase1-seed",
+      at: now,
+    });
+    audit.push({
+      at: now,
+      userId,
+      excluded: true,
+      reason: "bot",
+      actor: "system:phase1-seed",
+      note: "Seeded Phase 1 known-anomalous user (manual session validation).",
+    });
+  }
+  return { exclusions, audit };
+}
+
 /* ---------------------------------- Store -------------------------------- */
 
 function seedStore(): Store {
@@ -702,6 +787,7 @@ function seedStore(): Store {
     subscribers: [],
     counters: { invoice: 46, demo: 1041, contact: 311 },
     identity: { nodes: new Map(), merges: [] },
+    trafficQuality: seedTrafficQuality(),
   };
 }
 
@@ -871,4 +957,101 @@ export function eraseIdentity(anonId: string): number {
     reason: "auth",
   });
   return removed;
+}
+
+/* --------------------- Traffic-quality exclusion service ------------------ */
+// Phase 1 of the automated traffic-quality pipeline: retroactive exclusion.
+//
+// The exclusion list is the single parameter the analytics/query layer reads to
+// suppress non-organic users from EVERY derived metric. Nothing here deletes
+// events — exclusions are reversible and audited — so a metric recomputed after
+// marking a user reflects the exclusion without losing underlying data.
+
+/**
+ * The parameterized exclusion list: every user id currently marked non-organic.
+ * Query-layer code should call this and filter its input rows/users through it,
+ * rather than hardcoding ids or deleting raw events.
+ */
+export function getExcludedUserIds(): string[] {
+  const tq = getStore().trafficQuality;
+  const out: string[] = [];
+  for (const e of tq.exclusions.values()) {
+    if (e.excluded) out.push(e.userId);
+  }
+  return out;
+}
+
+/** True if the given user id (resolved through the identity graph) is excluded. */
+export function isUserExcluded(userId: string): boolean {
+  const tq = getStore().trafficQuality;
+  // Resolve through the identity graph so an exclusion follows merges: a user
+  // marked under one canonical id stays excluded after clusters merge.
+  const resolved = resolveUserId(userId);
+  return (
+    tq.exclusions.get(userId)?.excluded === true ||
+    tq.exclusions.get(resolved)?.excluded === true
+  );
+}
+
+/** Full detail on the current exclusions (for an analyst-facing view/API). */
+export function listExclusions(): TrafficExclusion[] {
+  return [...getStore().trafficQuality.exclusions.values()];
+}
+
+/**
+ * Analyst action: retroactively mark (or un-mark) a user id as non-organic.
+ * Idempotent per (userId, excluded) and append-only in the audit log so the
+ * exclusion history is fully traceable. Returns the resulting record.
+ */
+export function setUserExcluded(
+  userId: string,
+  excluded: boolean,
+  opts: { reason?: ExclusionReason; note?: string; actor?: string } = {}
+): TrafficExclusion {
+  const tq = getStore().trafficQuality;
+  const now = new Date().toISOString();
+  // Store under the canonical resolved id so exclusion is stable across merges.
+  const key = resolveUserId(userId);
+  const reason = opts.reason ?? "other";
+  const actor = opts.actor ?? "analyst";
+
+  const record: TrafficExclusion = {
+    userId: key,
+    excluded,
+    reason,
+    note: opts.note,
+    actor,
+    at: now,
+  };
+  tq.exclusions.set(key, record);
+  tq.audit.push({
+    at: now,
+    userId: key,
+    excluded,
+    reason,
+    actor,
+    note: opts.note,
+  });
+  return record;
+}
+
+/** Append-only audit trail of every exclusion change. */
+export function getExclusionAudit(): TrafficExclusionAudit[] {
+  return [...getStore().trafficQuality.audit];
+}
+
+/**
+ * Helper the query layer uses to apply the parameterized exclusion list to any
+ * collection of user-attributed rows. Keeps exclusion logic in ONE place so it
+ * propagates identically to funnels, retention cohorts, engagement averages,
+ * etc. (Phase 2/3 metrics will call this over the raw event log.)
+ */
+export function excludeNonOrganic<T>(
+  rows: T[],
+  getUserId: (row: T) => string | undefined
+): T[] {
+  return rows.filter((row) => {
+    const id = getUserId(row);
+    return id ? !isUserExcluded(id) : true;
+  });
 }
