@@ -3,7 +3,14 @@
 import { useEffect, useRef, useState } from "react";
 import { Badge, Button, Card, ScrollAffordance, SectionHeading, Stat, Tabs } from "@/components/ui";
 import { Donut, LineChart, Sparkline } from "@/components/charts";
-import { cn, fmtMoney, initScrollDepthTracking, trackEvent } from "@/lib/utils";
+import {
+  ACTIVATION_STEPS,
+  cn,
+  fmtMoney,
+  initScrollDepthTracking,
+  trackEvent,
+  trackFunnelStep,
+} from "@/lib/utils";
 import {
   IconArrowRight,
   IconBank,
@@ -90,6 +97,12 @@ function HeroEmailCapture() {
     setStatus("loading");
     setMessage("");
     trackEvent("hero_email_submit", { location: "above_fold" });
+    // Activation funnel: submitting the hero email is a key feature interaction
+    // (a real conversion attempt) within the first session.
+    trackFunnelStep(ACTIVATION_STEPS.KEY_FEATURE_INTERACTION, {
+      feature: "hero_email_capture",
+      location: "above_fold",
+    });
     try {
       const res = await fetch("/api/newsletter", {
         method: "POST",
@@ -460,6 +473,10 @@ export default function HomePage() {
   // Both are consent-gated inside the analytics helpers.
   useEffect(() => {
     trackEvent("page_view", { page: "/", section: "home" });
+    // Activation funnel — step 1: landing. This is the funnel entry point for
+    // the first-visit activation framework (replaces page-view-only tracking as
+    // the funnel baseline). Emitted through the shared SDK sink/identity.
+    trackFunnelStep(ACTIVATION_STEPS.LANDING, { page: "/", section: "home" });
     const cleanup = initScrollDepthTracking({ page: "/" });
     return cleanup;
   }, []);
@@ -507,7 +524,15 @@ export default function HomePage() {
                 <Button
                   href="/demo"
                   size="lg"
-                  onClick={() => trackEvent("hero_cta_click", { cta: "get_a_demo" })}
+                  onClick={() => {
+                    trackEvent("hero_cta_click", { cta: "get_a_demo" });
+                    // Activation funnel — key feature interaction: the primary
+                    // above-the-fold CTA click within the first session.
+                    trackFunnelStep(ACTIVATION_STEPS.KEY_FEATURE_INTERACTION, {
+                      feature: "hero_primary_cta",
+                      cta: "get_a_demo",
+                    });
+                  }}
                 >
                   Get a demo
                   <IconArrowRight className="h-4 w-4" />

@@ -19,7 +19,14 @@ import {
   IconRefresh,
   IconSearch,
 } from "@/components/icons";
-import { cn, fmtDate, fmtMoney } from "@/lib/utils";
+import {
+  ACTIVATION_STEPS,
+  cn,
+  fmtDate,
+  fmtMoney,
+  trackAhaMoment,
+  trackFunnelStep,
+} from "@/lib/utils";
 
 type Metrics = {
   totalBalance: number;
@@ -93,6 +100,21 @@ export default function OverviewPage() {
     document.title = "Overview — Keelstone Financial";
   }, []);
 
+  // Activation funnel — return trigger: an authenticated user reaching their
+  // dashboard is the strongest available "return" signal for the first-visit
+  // activation framework. Emitted through the shared SDK sink/identity so it
+  // joins the same funnel/session as the marketing-side landing + key-feature
+  // steps. Fires once per mount.
+  //
+  // NOTE: this is a proxy for the return trigger until the concrete aha action
+  // (and therefore the precise return definition) is set by qualitative
+  // research — see trackAhaMoment() / AHA_MOMENT_DEFINED in lib/utils.ts.
+  useEffect(() => {
+    trackFunnelStep(ACTIVATION_STEPS.RETURN_TRIGGER, {
+      surface: "dashboard_overview",
+    });
+  }, []);
+
   const load = useCallback(async () => {
     setError(null);
     try {
@@ -158,6 +180,22 @@ export default function OverviewPage() {
   }
 
   function exportCsv() {
+    // Activation funnel — key feature interaction: exporting transactions is a
+    // concrete, high-intent in-product action and a leading candidate for the
+    // "aha moment" pending qualitative validation. We emit it as a key-feature
+    // interaction now, and route a flag-gated (currently no-op) aha signal so
+    // the aha call site is wired but does NOT presume the definition.
+    trackFunnelStep(ACTIVATION_STEPS.KEY_FEATURE_INTERACTION, {
+      feature: "transactions_export_csv",
+      rowCount: filtered.length,
+      surface: "dashboard_overview",
+    });
+    // Gated: no-ops until AHA_MOMENT_DEFINED is flipped by research.
+    trackAhaMoment({
+      candidateAction: "transactions_export_csv",
+      rowCount: filtered.length,
+    });
+
     const header = [
       "Date",
       "Description",

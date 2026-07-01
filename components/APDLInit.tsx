@@ -8,6 +8,7 @@ import {
   deviceFingerprint,
   hasAnalyticsConsent,
   readCookie,
+  setInternalUser,
   writeCookie,
 } from '@/lib/utils';
 
@@ -73,6 +74,32 @@ async function resolvePersistentIdentity(): Promise<{
   }
 }
 
+/**
+ * Activation framework (Phase 1): internal-user exclusion.
+ *
+ * Proposal dependency: "Internal user exclusion filter to prevent test traffic
+ * from contaminating activation metrics." We tag traffic as internal at the
+ * identity-resolution point (the one place that knows the resolved user) so the
+ * shared analytics sink stamps every event with `isInternal` and the retention
+ * dashboard can filter test traffic out.
+ *
+ * Heuristics kept intentionally conservative (default: NOT internal):
+ *  - explicit override via NEXT_PUBLIC_APDL_INTERNAL=true (CI / staff builds)
+ *  - a resolved identity flagged internal by the identity service (prefix)
+ *
+ * TODO(Phase 1): replace the prefix heuristic with the authoritative internal
+ * list once the identity service exposes an `internal` attribute.
+ */
+function detectInternalUser(resolvedUserId: string | null): boolean {
+  const envFlag =
+    (process.env.NEXT_PUBLIC_APDL_INTERNAL ?? '').toLowerCase() === 'true';
+  if (envFlag) return true;
+  if (resolvedUserId && /^(internal_|staff_|test_)/i.test(resolvedUserId)) {
+    return true;
+  }
+  return false;
+}
+
 export default function APDLInit() {
   useEffect(() => {
     const endpoint = process.env.NEXT_PUBLIC_APDL_URL;
@@ -91,6 +118,15 @@ export default function APDLInit() {
     (async () => {
       const { resolvedUserId, anonId } = await resolvePersistentIdentity();
       if (cancelled) return;
+
+      // Activation Phase 1: stamp internal/test traffic so it can be excluded
+      // from activation + retention metrics. Set before any funnel event fires.
+      setInternalUser(detectInternalUser(resolvedUserId));
+
+      // Expose the resolved identity for funnel context (kept alongside the
+      // SDK's own identity so activation events join on the same id).
+      (window as Window & { __apdlResolvedUserId?: string | null }).__apdlResolvedUserId =
+        resolvedUserId;
 
       apdl = APDL.init({
         endpoint,

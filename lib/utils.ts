@@ -216,6 +216,10 @@ export function trackEvent(event: string, props: Record<string, unknown> = {}): 
       const r = getReferrerSource();
       return { referrerBucket: r.bucket, referrerHost: r.host };
     })(),
+    // Activation-framework context (session id + internal-user flag) attached
+    // to every event so the funnel can be reconstructed as an ordered,
+    // per-session sequence and internal/test traffic can be filtered out.
+    ...activationContext(),
     ...props,
   };
   if (Array.isArray(layer)) layer.push(payload);
@@ -290,4 +294,146 @@ export function initScrollDepthTracking(
     window.removeEventListener("scroll", onScroll);
     window.removeEventListener("resize", onScroll);
   };
+}
+
+/* ----------------------- Activation funnel (Phase 1) ---------------------- */
+// First-visit activation framework — INSTRUMENTATION ONLY.
+//
+// Scope note (per proposal): Phase 1 is instrumentation + qualitative research.
+// Phase 2 (the onboarding UI flow) and the concrete "aha moment" action are
+// GATED on qualitative outreach to the June 22 cohort and a minimum cohort
+// size (100 users; current scale ~44). This module ships the event schema so
+// the funnel is captured now and is ready to reconstruct Day-1/Day-7 retention
+// vs. aha-completion once acquisition scales — WITHOUT presuming the aha action
+// or building the onboarding flow.
+//
+// All events flow through `trackEvent`, so they inherit the existing
+// consent gate AND the APDL SDK sink/identity (see components/APDLInit.tsx).
+// This avoids a parallel emitter and keeps funnel events on the same identity
+// graph as the rest of the app.
+
+/**
+ * Ordered activation-funnel steps. The numeric `order` lets analytics
+ * reconstruct ordered, per-session sequences (funnel queries) rather than the
+ * previous page-view-only counts.
+ *
+ * NOTE: `aha_moment` is intentionally a placeholder here. The specific action
+ * that constitutes the "aha moment" is UNKNOWN until qualitative research
+ * completes; emit it only via `trackAhaMoment()` (flag-gated) once defined.
+ */
+export const ACTIVATION_STEPS = {
+  LANDING: { name: "landing", order: 1 },
+  KEY_FEATURE_INTERACTION: { name: "key_feature_interaction", order: 2 },
+  AHA_MOMENT: { name: "aha_moment", order: 3 },
+  RETURN_TRIGGER: { name: "return_trigger", order: 4 },
+} as const;
+
+export type ActivationStepName =
+  (typeof ACTIVATION_STEPS)[keyof typeof ACTIVATION_STEPS]["name"];
+
+const ACTIVATION_SESSION_KEY = "apdl_activation_session";
+const ACTIVATION_INTERNAL_KEY = "__apdlInternalUser";
+
+type ActivationWindow = Window & {
+  [ACTIVATION_INTERNAL_KEY]?: boolean;
+  __apdlResolvedUserId?: string | null;
+};
+
+/**
+ * Stable per-session id for the activation funnel. Persisted in sessionStorage
+ * so all funnel steps within a single first visit share one id (enabling
+ * ordered per-session funnel queries). Falls back to an in-memory id if
+ * sessionStorage is unavailable (e.g. privacy mode).
+ */
+let inMemorySessionId: string | null = null;
+export function getActivationSessionId(): string {
+  if (typeof window === "undefined") {
+    return inMemorySessionId ?? (inMemorySessionId = "sess_ssr");
+  }
+  try {
+    const existing = window.sessionStorage.getItem(ACTIVATION_SESSION_KEY);
+    if (existing) return existing;
+    const id =
+      "sess_" +
+      (typeof crypto !== "undefined" && "randomUUID" in crypto
+        ? crypto.randomUUID().replace(/-/g, "")
+        : Math.random().toString(16).slice(2) + Date.now().toString(16));
+    window.sessionStorage.setItem(ACTIVATION_SESSION_KEY, id);
+    return id;
+  } catch {
+    return inMemorySessionId ?? (inMemorySessionId = "sess_mem_" + Date.now().toString(16));
+  }
+}
+
+/**
+ * Internal-user exclusion hook (proposal dependency: "Internal user exclusion
+ * filter to prevent test traffic from contaminating activation metrics").
+ *
+ * This does NOT decide who is internal — it exposes a flag that the identity
+ * resolution path (APDLInit) can set once it knows the resolved user, so every
+ * event is tagged `isInternal` and analytics can filter test traffic out.
+ * Default is `false` (treat as real traffic) until proven internal.
+ */
+export function setInternalUser(isInternal: boolean): void {
+  if (typeof window === "undefined") return;
+  (window as ActivationWindow)[ACTIVATION_INTERNAL_KEY] = isInternal;
+}
+
+export function isInternalUser(): boolean {
+  if (typeof window === "undefined") return false;
+  return (window as ActivationWindow)[ACTIVATION_INTERNAL_KEY] === true;
+}
+
+/** Context attached to every event so the funnel is session- and identity-aware. */
+function activationContext(): Record<string, unknown> {
+  return {
+    activationSessionId: getActivationSessionId(),
+    isInternal: isInternalUser(),
+  };
+}
+
+/**
+ * Emit an ordered activation-funnel step through the shared analytics sink.
+ *
+ * @param step  One of ACTIVATION_STEPS (except AHA_MOMENT — use trackAhaMoment).
+ * @param props Additional low-entropy reporting dimensions (e.g. which feature).
+ */
+export function trackFunnelStep(
+  step: { name: ActivationStepName; order: number },
+  props: Record<string, unknown> = {}
+): void {
+  trackEvent("activation_funnel_step", {
+    funnelStep: step.name,
+    funnelStepOrder: step.order,
+    ...props,
+  });
+}
+
+/**
+ * Flag gate for the aha-moment event.
+ *
+ * The aha action is UNDEFINED until qualitative research (June 22 cohort)
+ * identifies the expected-vs-actual value gap. Until then this is OFF, so no
+ * guessed aha event contaminates the funnel. When research defines the action,
+ * flip this flag (ideally via a real feature-flag/env source) and instrument
+ * the concrete call site.
+ *
+ * TODO(Phase 2, gated): replace with a real flag source once the aha action is
+ * agreed, then wire `trackAhaMoment()` into that concrete action.
+ */
+export const AHA_MOMENT_DEFINED = false;
+
+/**
+ * Emit the aha-moment funnel step. No-ops until AHA_MOMENT_DEFINED is true, so
+ * this can be wired into a candidate call site now without shipping a guessed
+ * definition into production analytics.
+ */
+export function trackAhaMoment(
+  props: Record<string, unknown> = {}
+): void {
+  if (!AHA_MOMENT_DEFINED) {
+    // Intentionally a no-op until the aha action is defined by research.
+    return;
+  }
+  trackFunnelStep(ACTIVATION_STEPS.AHA_MOMENT, props);
 }
