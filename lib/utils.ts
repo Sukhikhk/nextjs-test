@@ -1,3 +1,5 @@
+import { APDL } from "@apdl-oss/sdk";
+
 export function cn(...parts: Array<string | false | null | undefined>): string {
   return parts.filter(Boolean).join(" ");
 }
@@ -190,36 +192,88 @@ export function getReferrerSource(): ReferrerSource {
   return { bucket: "referral", host };
 }
 
-/** Minimal shape of the analytics data layer used across the app. */
-type ApdlEvent = Record<string, unknown> & { event: string };
-type ApdlWindow = Window & {
-  apdl?: { push: (e: ApdlEvent) => void } | ApdlEvent[];
-  __apdlConsent?: boolean;
-};
+/* --------------------------- Analytics: emission --------------------------- */
+// IMPORTANT: events must be emitted through the APDL SDK's own `track` so they
+// carry the app's resolved identity and reach the ingestion backend. The SDK
+// does NOT read `window.apdl` / any array data layer — pushing there lands on
+// no backend. `APDL.init()` is an idempotent, SSR-safe singleton that reuses
+// the client bootstrapped in components/APDLInit.tsx (keyed by the env client
+// key), so calling it here reuses that client rather than opening a new one.
+// See APDL_SDK_JS.md.
+
+/** Standard segmentation dimensions attached to every event. */
+function segmentationProps(): Record<string, unknown> {
+  const r = getReferrerSource();
+  return {
+    deviceType: getDeviceType(),
+    referrerBucket: r.bucket,
+    referrerHost: r.host,
+  };
+}
 
 /**
- * Push an event to the `apdl` data layer, consent-gated. Supports both a
- * push-style sink (`apdl.push`) and a raw array data layer. No-ops on the
- * server or without consent.
+ * Emit an analytics event through the APDL SDK.
+ *
+ * No-ops on the server (so `APDL.init()` only runs in the browser, reusing the
+ * client bootstrapped by components/APDLInit.tsx). Consent is enforced inside
+ * the SDK; we keep the local gate as a cheap early-out that matches prior
+ * behavior. Defensive: if the SDK is inert/unavailable, this quietly no-ops
+ * rather than throwing.
  */
 export function trackEvent(event: string, props: Record<string, unknown> = {}): void {
   if (typeof window === "undefined") return;
   if (!hasAnalyticsConsent()) return;
-  const w = window as ApdlWindow;
-  const layer = w.apdl ?? (w.apdl = []);
-  const payload: ApdlEvent = {
-    event,
-    ts: Date.now(),
-    // Phase 1 segmentation dimensions attached to every event.
-    deviceType: getDeviceType(),
-    ...(() => {
-      const r = getReferrerSource();
-      return { referrerBucket: r.bucket, referrerHost: r.host };
-    })(),
-    ...props,
-  };
-  if (Array.isArray(layer)) layer.push(payload);
-  else layer.push(payload);
+  try {
+    // Reuse the app's env-configured client (idempotent singleton).
+    const client = APDL.init();
+    client.track(event, {
+      ts: Date.now(),
+      ...segmentationProps(),
+      ...props,
+    });
+  } catch {
+    // SDK inert/unavailable — nothing to do.
+  }
+}
+
+/* --------------------------- Activation instrumentation --------------------------- */
+// Phase 2 of the first-visit activation framework.
+//
+// The only CONFIRMED conversion action in the dataset is a form submission, so
+// `activation_complete` is emitted on successful submit of the primary lead
+// forms (hero email capture, demo request, contact). Each call passes a
+// `method` so the eventual aha-moment analysis (Phase 1, still pending product
+// alignment) can attribute activation to a specific action.
+//
+// TODO(Phase 1): once the aha moment is defined via qualitative outreach to the
+// June 22 cohort, point `trackActivation` at that specific action (and revisit
+// whether every form submit should count).
+// TODO(Phase 3): build the in-session onboarding UI (progress indicator,
+// contextual tooltips, single above-the-fold CTA) that guides first-time
+// visitors toward the confirmed aha moment. Must be dismissible and must not
+// interfere with the existing form submission flow.
+// TODO(Retention): Day-1 / Day-7 cohort measurement keys off this event, but is
+// blocked on the retention-query bug fix (empty-cohort bug) landing first.
+
+/** Canonical activation event name shared by all activation call sites. */
+export const ACTIVATION_EVENT = "activation_complete";
+
+/** Sources that currently count as activation (confirmed conversion actions). */
+export type ActivationMethod =
+  | "hero_email_capture"
+  | "demo_request"
+  | "contact_form";
+
+/**
+ * Emit the named activation event. Thin wrapper over `trackEvent` so the event
+ * name stays consistent across call sites and the retention framework can rely
+ * on a single milestone.
+ */
+export function trackActivation(
+  method: ActivationMethod,
+  props: Record<string, unknown> = {}
+): void {
+  trackEvent(ACTIVATION_EVENT, { method, ...props });
 }
 
 /**
