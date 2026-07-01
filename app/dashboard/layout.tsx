@@ -12,12 +12,14 @@ import {
   IconFile,
   IconLogout,
   IconSend,
+  IconShield,
 } from "@/components/icons";
 
 const navItems = [
   { href: "/dashboard", label: "Overview", icon: IconChart },
   { href: "/dashboard/payments", label: "Payments", icon: IconSend },
   { href: "/dashboard/invoices", label: "Invoices", icon: IconFile },
+  { href: "/dashboard/data-quality", label: "Data Quality", icon: IconShield },
 ];
 
 type User = { name: string; email: string; org: string };
