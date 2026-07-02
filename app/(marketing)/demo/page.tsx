@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Button,
   Card,
@@ -63,9 +63,42 @@ const PRODUCTS = [
   },
 ];
 
+type Attribution = {
+  utm_source?: string;
+  utm_medium?: string;
+  utm_campaign?: string;
+  utm_term?: string;
+  utm_content?: string;
+  referrer?: string;
+  landing_page?: string;
+};
+
+function captureAttribution(): Attribution {
+  if (typeof window === "undefined") return {};
+  const params = new URLSearchParams(window.location.search);
+  const pick = (key: string) => {
+    const v = params.get(key);
+    return v && v.trim() ? v.trim() : undefined;
+  };
+  return {
+    utm_source: pick("utm_source"),
+    utm_medium: pick("utm_medium"),
+    utm_campaign: pick("utm_campaign"),
+    utm_term: pick("utm_term"),
+    utm_content: pick("utm_content"),
+    referrer: document.referrer || undefined,
+    landing_page: window.location.pathname || undefined,
+  };
+}
+
 export default function DemoPage() {
   useEffect(() => {
     document.title = "Get a demo — Keelstone Financial";
+  }, []);
+
+  const attribution = useRef<Attribution>({});
+  useEffect(() => {
+    attribution.current = captureAttribution();
   }, []);
 
   const [step, setStep] = useState(0);
@@ -154,6 +187,7 @@ export default function DemoPage() {
           teamSize,
           products: selected,
           notes: combinedNotes,
+          ...attribution.current,
         }),
       });
       const data = (await res.json().catch(() => null)) as

@@ -96,6 +96,45 @@ export type Incident = {
 
 export type SessionUser = { email: string; name: string; org: string };
 
+/* --------------------------- Traffic attribution ------------------------- */
+
+/**
+ * UTM / referrer attribution captured at form-submit time on the marketing
+ * site. Every field is optional: submissions with no campaign params (e.g.
+ * direct traffic) must still succeed. Persisted alongside each contact/demo
+ * submission so future conversions are attributable to a traffic channel.
+ */
+export type AttributionFields = {
+  utm_source?: string;
+  utm_medium?: string;
+  utm_campaign?: string;
+  utm_term?: string;
+  utm_content?: string;
+  referrer?: string;
+  landing_page?: string;
+};
+
+export type ContactSubmission = {
+  id: string;
+  name: string;
+  email: string;
+  company: string;
+  topic: string;
+  message: string;
+  receivedAt: string;
+} & AttributionFields;
+
+export type DemoRequest = {
+  reference: string;
+  company: string;
+  name: string;
+  email: string;
+  teamSize: string;
+  products: string[];
+  notes: string;
+  receivedAt: string;
+} & AttributionFields;
+
 /* ----------------------------- Identity graph ---------------------------- */
 
 /**
@@ -142,8 +181,8 @@ type Store = {
   balanceHistory: number[];
   users: { email: string; password: string; name: string; org: string }[];
   sessions: Map<string, SessionUser>;
-  contactMessages: Record<string, unknown>[];
-  demoRequests: Record<string, unknown>[];
+  contactMessages: ContactSubmission[];
+  demoRequests: DemoRequest[];
   subscribers: string[];
   counters: { invoice: number; demo: number; contact: number };
   identity: IdentityGraph;

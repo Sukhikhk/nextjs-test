@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   Button,
   Card,
@@ -52,9 +52,42 @@ type FieldErrors = {
   message?: string;
 };
 
+type Attribution = {
+  utm_source?: string;
+  utm_medium?: string;
+  utm_campaign?: string;
+  utm_term?: string;
+  utm_content?: string;
+  referrer?: string;
+  landing_page?: string;
+};
+
+function captureAttribution(): Attribution {
+  if (typeof window === "undefined") return {};
+  const params = new URLSearchParams(window.location.search);
+  const pick = (key: string) => {
+    const v = params.get(key);
+    return v && v.trim() ? v.trim() : undefined;
+  };
+  return {
+    utm_source: pick("utm_source"),
+    utm_medium: pick("utm_medium"),
+    utm_campaign: pick("utm_campaign"),
+    utm_term: pick("utm_term"),
+    utm_content: pick("utm_content"),
+    referrer: document.referrer || undefined,
+    landing_page: window.location.pathname || undefined,
+  };
+}
+
 export default function ContactPage() {
   useEffect(() => {
     document.title = "Contact — Keelstone Financial";
+  }, []);
+
+  const attribution = useRef<Attribution>({});
+  useEffect(() => {
+    attribution.current = captureAttribution();
   }, []);
 
   const [name, setName] = useState("");
@@ -100,6 +133,7 @@ export default function ContactPage() {
           company: company.trim() || undefined,
           topic,
           message: message.trim(),
+          ...attribution.current,
         }),
       });
       const data = (await res.json().catch(() => null)) as
