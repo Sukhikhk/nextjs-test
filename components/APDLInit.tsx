@@ -10,6 +10,7 @@ import {
   readCookie,
   writeCookie,
 } from '@/lib/utils';
+import { captureEntrySource } from '@/lib/analytics/captureEntrySource';
 
 /**
  * Phase 1: resolve (or assign) a persistent first-party identity before the
@@ -78,6 +79,12 @@ export default function APDLInit() {
     const endpoint = process.env.NEXT_PUBLIC_APDL_URL;
     const clientKey = process.env.NEXT_PUBLIC_APDL_CLIENT_KEY;
 
+    // Capture the visitor's traffic source on first client-side load. This is
+    // done synchronously at mount so UTM params are stripped from the visible
+    // URL promptly and the session/first-touch records are persisted even if
+    // the SDK is not configured in this environment.
+    const entrySource = captureEntrySource();
+
     if (!endpoint || !clientKey) {
       console.warn(
         '[APDL] init skipped: set NEXT_PUBLIC_APDL_URL and NEXT_PUBLIC_APDL_CLIENT_KEY in .env.local',
@@ -105,6 +112,13 @@ export default function APDLInit() {
           : {}),
         ...(anonId ? { anonymousId: anonId } : {}),
       });
+
+      // Fire the traffic-attribution event through the SDK so it carries the
+      // app's resolved identity and reaches the ingestion backend. Emitted
+      // after init so distinctId/anonymousId are already resolved.
+      if (entrySource) {
+        apdl.track('page_entry', { ...entrySource });
+      }
     })();
 
     return () => {
