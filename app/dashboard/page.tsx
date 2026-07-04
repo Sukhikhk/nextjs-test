@@ -19,6 +19,7 @@ import {
   IconRefresh,
   IconSearch,
 } from "@/components/icons";
+import FunnelChart from "@/components/analytics/FunnelChart";
 import { cn, fmtDate, fmtMoney } from "@/lib/utils";
 
 type Metrics = {
@@ -378,6 +379,22 @@ export default function OverviewPage() {
           </ul>
         </Card>
       </div>
+
+      {/* Analytics funnel */}
+      <Card>
+        <div>
+          <h2 className="text-base font-semibold tracking-tight text-slate-900">
+            Analytics funnel
+          </h2>
+          <p className="mt-0.5 text-sm text-slate-500">
+            Unique users reaching each step — page → click → scroll-depth →
+            form-submit
+          </p>
+        </div>
+        <div className="mt-5">
+          <FunnelChart />
+        </div>
+      </Card>
 
       {/* Transactions */}
       <Card>
