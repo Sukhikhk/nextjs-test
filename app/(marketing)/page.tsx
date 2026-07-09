@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { Badge, Button, Card, ScrollAffordance, SectionHeading, Stat, Tabs } from "@/components/ui";
 import { Donut, LineChart, Sparkline } from "@/components/charts";
 import { cn, fmtMoney, initScrollDepthTracking, trackEvent } from "@/lib/utils";
+import MidPageCTA from "@/components/MidPageCTA";
 import {
   IconArrowRight,
   IconBank,
@@ -725,6 +726,11 @@ export default function HomePage() {
           </div>
         </div>
       </section>
+
+      {/* --------- Experiment: mid-page CTA (treatment variant only) -------- */}
+      {/* Additive insertion after the 3rd major content section (Product
+          showcase). Renders null for control / unresolved users. */}
+      <MidPageCTA />
 
       {/* --------------------------- Testimonials -------------------------- */}
       <section className="bg-white py-16 sm:py-24">
